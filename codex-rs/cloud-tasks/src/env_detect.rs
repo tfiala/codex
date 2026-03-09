@@ -21,40 +21,53 @@ pub struct AutodetectSelection {
     pub label: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RepoRef {
+    host: String,
+    owner: String,
+    repo: String,
+}
+
 pub async fn autodetect_environment_id(
     base_url: &str,
     headers: &HeaderMap,
     desired_label: Option<String>,
 ) -> anyhow::Result<AutodetectSelection> {
-    // 1) Try repo-specific environments based on local git origins (GitHub only, like VSCode)
+    // 1) Try repo-specific environments based on local git origins.
     let origins = get_git_origins();
     crate::append_error_log(format!("env: git origins: {origins:?}"));
     let mut by_repo_envs: Vec<CodeEnvironment> = Vec::new();
     for origin in &origins {
-        if let Some((owner, repo)) = parse_owner_repo(origin) {
-            let url = if base_url.contains("/backend-api") {
-                format!(
-                    "{}/wham/environments/by-repo/{}/{}/{}",
-                    base_url, "github", owner, repo
-                )
-            } else {
-                format!(
-                    "{}/api/codex/environments/by-repo/{}/{}/{}",
-                    base_url, "github", owner, repo
-                )
-            };
-            crate::append_error_log(format!("env: GET {url}"));
-            match get_json::<Vec<CodeEnvironment>>(&url, headers).await {
-                Ok(mut list) => {
-                    crate::append_error_log(format!(
-                        "env: by-repo returned {} env(s) for {owner}/{repo}",
-                        list.len(),
-                    ));
-                    by_repo_envs.append(&mut list);
+        if let Some(repo_ref) = parse_repo_ref(origin) {
+            for provider in provider_candidates_for_host(&repo_ref.host) {
+                let url = if base_url.contains("/backend-api") {
+                    format!(
+                        "{}/wham/environments/by-repo/{}/{}/{}",
+                        base_url, provider, repo_ref.owner, repo_ref.repo
+                    )
+                } else {
+                    format!(
+                        "{}/api/codex/environments/by-repo/{}/{}/{}",
+                        base_url, provider, repo_ref.owner, repo_ref.repo
+                    )
+                };
+                crate::append_error_log(format!("env: GET {url}"));
+                match get_json::<Vec<CodeEnvironment>>(&url, headers).await {
+                    Ok(mut list) => {
+                        crate::append_error_log(format!(
+                            "env: by-repo returned {} env(s) for {provider}/{}/{}",
+                            list.len(),
+                            repo_ref.owner,
+                            repo_ref.repo
+                        ));
+                        by_repo_envs.append(&mut list);
+                        break;
+                    }
+                    Err(e) => crate::append_error_log(format!(
+                        "env: by-repo fetch failed for {provider}/{}/{}: {e}",
+                        repo_ref.owner, repo_ref.repo
+                    )),
                 }
-                Err(e) => crate::append_error_log(format!(
-                    "env: by-repo fetch failed for {owner}/{repo}: {e}"
-                )),
             }
         }
     }
@@ -214,40 +227,65 @@ fn uniq(mut v: Vec<String>) -> Vec<String> {
     v
 }
 
-fn parse_owner_repo(url: &str) -> Option<(String, String)> {
-    // Normalize common prefixes and handle multiple SSH/HTTPS variants.
-    let mut s = url.trim().to_string();
-    // Drop protocol scheme for ssh URLs
+fn parse_repo_ref(url: &str) -> Option<RepoRef> {
+    let mut s = url.trim();
+    if s.is_empty() {
+        return None;
+    }
     if let Some(rest) = s.strip_prefix("ssh://") {
-        s = rest.to_string();
+        s = rest;
     }
-    // Accept any user before @github.com (e.g., git@, org-123@)
-    if let Some(idx) = s.find("@github.com:") {
-        let rest = &s[idx + "@github.com:".len()..];
-        let rest = rest.trim_start_matches('/').trim_end_matches(".git");
-        let mut parts = rest.splitn(2, '/');
-        let owner = parts.next()?.to_string();
-        let repo = parts.next()?.to_string();
-        crate::append_error_log(format!("env: parsed SSH GitHub origin => {owner}/{repo}"));
-        return Some((owner, repo));
-    }
-    // HTTPS or git protocol
-    for prefix in [
-        "https://github.com/",
-        "http://github.com/",
-        "git://github.com/",
-        "github.com/",
-    ] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            let rest = rest.trim_start_matches('/').trim_end_matches(".git");
-            let mut parts = rest.splitn(2, '/');
-            let owner = parts.next()?.to_string();
-            let repo = parts.next()?.to_string();
-            crate::append_error_log(format!("env: parsed HTTP GitHub origin => {owner}/{repo}"));
-            return Some((owner, repo));
+
+    let (host_part, path_part) = if let Some((scheme, rest)) = s.split_once("://") {
+        if scheme.is_empty() {
+            return None;
         }
+        let (authority, path) = rest.split_once('/')?;
+        (authority, path)
+    } else if s.contains('@') && s.contains(':') {
+        let (lhs, rhs) = s.split_once(':')?;
+        (lhs, rhs)
+    } else if let Some((host, path)) = s.split_once('/') {
+        (host, path)
+    } else {
+        return None;
+    };
+
+    let host = host_part
+        .rsplit('@')
+        .next()
+        .unwrap_or(host_part)
+        .split(':')
+        .next()
+        .unwrap_or(host_part)
+        .trim()
+        .trim_end_matches('/');
+
+    let path = path_part
+        .trim()
+        .trim_start_matches('/')
+        .trim_end_matches(".git");
+    let mut parts = path.splitn(3, '/');
+    let owner = parts.next()?.trim();
+    let repo = parts.next()?.trim();
+    if host.is_empty() || owner.is_empty() || repo.is_empty() {
+        return None;
     }
-    None
+
+    Some(RepoRef {
+        host: host.to_string(),
+        owner: owner.to_string(),
+        repo: repo.to_string(),
+    })
+}
+
+fn provider_candidates_for_host(host: &str) -> Vec<&'static str> {
+    if host.eq_ignore_ascii_case("github.com") {
+        vec!["github"]
+    } else {
+        // Try Forgejo/Gitea for self-hosted instances first, then GitHub as fallback.
+        vec!["forgejo", "gitea", "github"]
+    }
 }
 
 /// List environments for the current repo(s) with a fallback to the global list.
@@ -258,48 +296,60 @@ pub async fn list_environments(
 ) -> anyhow::Result<Vec<crate::app::EnvironmentRow>> {
     let mut map: HashMap<String, crate::app::EnvironmentRow> = HashMap::new();
 
-    // 1) By-repo lookup for each parsed GitHub origin
+    // 1) By-repo lookup for each parsed origin.
     let origins = get_git_origins();
     for origin in &origins {
-        if let Some((owner, repo)) = parse_owner_repo(origin) {
-            let url = if base_url.contains("/backend-api") {
-                format!(
-                    "{}/wham/environments/by-repo/{}/{}/{}",
-                    base_url, "github", owner, repo
-                )
-            } else {
-                format!(
-                    "{}/api/codex/environments/by-repo/{}/{}/{}",
-                    base_url, "github", owner, repo
-                )
-            };
-            match get_json::<Vec<CodeEnvironment>>(&url, headers).await {
-                Ok(list) => {
-                    info!("env_tui: by-repo {}:{} -> {} envs", owner, repo, list.len());
-                    for e in list {
-                        let entry =
-                            map.entry(e.id.clone())
-                                .or_insert_with(|| crate::app::EnvironmentRow {
+        if let Some(repo_ref) = parse_repo_ref(origin) {
+            for provider in provider_candidates_for_host(&repo_ref.host) {
+                let url = if base_url.contains("/backend-api") {
+                    format!(
+                        "{}/wham/environments/by-repo/{}/{}/{}",
+                        base_url, provider, repo_ref.owner, repo_ref.repo
+                    )
+                } else {
+                    format!(
+                        "{}/api/codex/environments/by-repo/{}/{}/{}",
+                        base_url, provider, repo_ref.owner, repo_ref.repo
+                    )
+                };
+                match get_json::<Vec<CodeEnvironment>>(&url, headers).await {
+                    Ok(list) => {
+                        info!(
+                            "env_tui: by-repo {provider}/{}/{} -> {} envs",
+                            repo_ref.owner,
+                            repo_ref.repo,
+                            list.len()
+                        );
+                        for e in list {
+                            let entry = map.entry(e.id.clone()).or_insert_with(|| {
+                                crate::app::EnvironmentRow {
                                     id: e.id.clone(),
                                     label: e.label.clone(),
                                     is_pinned: e.is_pinned.unwrap_or(false),
-                                    repo_hints: Some(format!("{owner}/{repo}")),
-                                });
-                        // Merge: keep label if present, or use new; accumulate pinned flag
-                        if entry.label.is_none() {
-                            entry.label = e.label.clone();
+                                    repo_hints: Some(format!(
+                                        "{}/{}",
+                                        repo_ref.owner, repo_ref.repo
+                                    )),
+                                }
+                            });
+                            // Merge: keep label if present, or use new; accumulate pinned flag
+                            if entry.label.is_none() {
+                                entry.label = e.label.clone();
+                            }
+                            entry.is_pinned = entry.is_pinned || e.is_pinned.unwrap_or(false);
+                            if entry.repo_hints.is_none() {
+                                entry.repo_hints =
+                                    Some(format!("{}/{}", repo_ref.owner, repo_ref.repo));
+                            }
                         }
-                        entry.is_pinned = entry.is_pinned || e.is_pinned.unwrap_or(false);
-                        if entry.repo_hints.is_none() {
-                            entry.repo_hints = Some(format!("{owner}/{repo}"));
-                        }
+                        break;
                     }
-                }
-                Err(e) => {
-                    warn!(
-                        "env_tui: by-repo fetch failed for {}/{}: {}",
-                        owner, repo, e
-                    );
+                    Err(e) => {
+                        warn!(
+                            "env_tui: by-repo fetch failed for {provider}/{}/{}: {}",
+                            repo_ref.owner, repo_ref.repo, e
+                        );
+                    }
                 }
             }
         }
@@ -358,4 +408,81 @@ pub async fn list_environments(
         a.id.cmp(&b.id)
     });
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RepoRef;
+    use super::parse_repo_ref;
+    use super::provider_candidates_for_host;
+
+    #[test]
+    fn parse_repo_ref_supports_github_https() {
+        let got = parse_repo_ref("https://github.com/openai/codex.git");
+        assert_eq!(
+            got,
+            Some(RepoRef {
+                host: "github.com".to_string(),
+                owner: "openai".to_string(),
+                repo: "codex".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_repo_ref_supports_github_ssh_scp() {
+        let got = parse_repo_ref("git@github.com:openai/codex.git");
+        assert_eq!(
+            got,
+            Some(RepoRef {
+                host: "github.com".to_string(),
+                owner: "openai".to_string(),
+                repo: "codex".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_repo_ref_supports_forgejo_https() {
+        let got = parse_repo_ref("https://git.home.invezt.io/infra/acc");
+        assert_eq!(
+            got,
+            Some(RepoRef {
+                host: "git.home.invezt.io".to_string(),
+                owner: "infra".to_string(),
+                repo: "acc".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_repo_ref_supports_forgejo_ssh_url() {
+        let got = parse_repo_ref("ssh://git@git.home.invezt.io/infra/acc.git");
+        assert_eq!(
+            got,
+            Some(RepoRef {
+                host: "git.home.invezt.io".to_string(),
+                owner: "infra".to_string(),
+                repo: "acc".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_repo_ref_rejects_non_repo_input() {
+        assert_eq!(parse_repo_ref("not-a-remote"), None);
+    }
+
+    #[test]
+    fn provider_candidates_github_only() {
+        assert_eq!(provider_candidates_for_host("github.com"), vec!["github"]);
+    }
+
+    #[test]
+    fn provider_candidates_self_hosted_prefers_forgejo_and_gitea() {
+        assert_eq!(
+            provider_candidates_for_host("git.home.invezt.io"),
+            vec!["forgejo", "gitea", "github"]
+        );
+    }
 }
